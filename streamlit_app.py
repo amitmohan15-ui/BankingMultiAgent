@@ -1,5 +1,8 @@
 """Streamlit Cloud Entrypoint: Banking Multi-Agent Personal Financial Management System.
 
+Matches the two-column dashboard + bottom Customer Financial Profile layout
+of banking_gradio_app.py for deployment on Streamlit Community Cloud.
+
 Run locally:
     streamlit run streamlit_app.py
 """
@@ -13,6 +16,12 @@ from banking_multi_agent.graph import build_banking_graph, run_banking_query
 from models import available_providers, which_provider
 
 load_dotenv()
+
+st.set_page_config(
+    page_title="Banking Multi-Agent Personal Financial Manager",
+    page_icon=":material/account_balance:",
+    layout="wide",
+)
 
 
 def _find_in_secrets(mapping: dict, target_upper: str) -> str:
@@ -39,18 +48,10 @@ def _sync_secrets_to_env() -> None:
             if found:
                 os.environ[key] = found
 
-    # Apply session-entered fallback keys if provided in sidebar
     if st.session_state.get("session_groq_key"):
         os.environ["GROQ_API_KEY"] = st.session_state["session_groq_key"].strip()
     if st.session_state.get("session_deepseek_key"):
         os.environ["DEEPSEEK_API_KEY"] = st.session_state["session_deepseek_key"].strip()
-
-
-st.set_page_config(
-    page_title="Banking Multi-Agent Financial Manager",
-    page_icon=":material/account_balance:",
-    layout="wide",
-)
 
 
 @st.cache_resource(max_entries=1)
@@ -65,6 +66,7 @@ def _init_session_state() -> None:
         "active_customer_id": "CUST-1001",
         "query_input": "Show me my overall financial position and tell me how I am doing against my financial goals.",
         "last_result": None,
+        "plan_generated_notice": "",
         "prof_savings": "",
         "prof_income": "",
         "prof_other_assets": "",
@@ -127,10 +129,37 @@ def _fmt_inr(amount: float | None) -> str:
     return f"INR {amount:,.0f}"
 
 
-def _render_results(result: dict) -> None:
+def _execute_query_safely(request: str, customer_id: str, chosen_provider: str | None) -> dict | None:
+    """Run the multi-agent query and surface friendly UI errors instead of raw tracebacks."""
+    try:
+        return run_banking_query(
+            request=request,
+            customer_id=customer_id,
+            graph=graph,
+            provider=chosen_provider,
+        )
+    except Exception as exc:
+        err_text = str(exc)
+        if "rate" in err_text.lower() or "429" in err_text or "413" in err_text:
+            st.error(
+                "The LLM provider hit a rate or token-per-minute limit. Wait 30–60 seconds and try again, "
+                "or switch **LLM provider** to **DeepSeek**.",
+                title="Provider rate limit reached",
+                icon=":material/hourglass_top:",
+            )
+        else:
+            st.error(
+                f"Unable to complete the request right now ({type(exc).__name__}). Please try again.",
+                title="Request error",
+                icon=":material/error:",
+            )
+        return None
+
+
+def _render_dashboard_and_response(result: dict) -> None:
     metrics = result.get("dashboard_metrics", {})
     if not metrics or "error" in metrics:
-        st.error("Unable to load authorized dashboard metrics.", icon=":material/error:")
+        st.error("No authorized dashboard metrics available.", icon=":material/error:")
         return
 
     pattern = (result.get("pattern") or "N/A").upper()
@@ -138,89 +167,91 @@ def _render_results(result: dict) -> None:
     passed = result.get("passed", False)
     consulted = ", ".join(metrics.get("consulted_domains", []))
 
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.badge(f"Pattern: {pattern}", color="blue")
-        st.badge(
-            "Supervisor: PASSED" if passed else f"Supervisor: {rounds} round(s)",
-            color="green" if passed else "orange",
-        )
-        st.caption(
-            f"Customer: {metrics.get('customer_name')} (`{metrics.get('customer_id')}`) | "
-            f"Tier: {metrics.get('tier')} | Data as of: {metrics.get('data_as_of')} | "
-            f"Consulted: {consulted}"
-        )
-
-    # KPI row
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        st.metric(
-            "Savings balance",
-            _fmt_inr(metrics.get("savings_balance")),
-            border=True,
-            height="stretch",
-        )
-    with col2:
-        st.metric(
-            "Investments & MF",
-            _fmt_inr(
-                (metrics.get("investment_portfolio_value") or 0.0)
-                + (metrics.get("mutual_fund_exposure") or 0.0)
-                if (
-                    metrics.get("investment_portfolio_value") is not None
-                    or metrics.get("mutual_fund_exposure") is not None
-                )
-                else None
-            ),
-            border=True,
-            height="stretch",
-        )
-    with col3:
-        st.metric(
-            "Total liabilities",
-            _fmt_inr(metrics.get("verified_liabilities_from_consulted_domains")),
-            border=True,
-            height="stretch",
-        )
-    with col4:
-        st.metric(
-            "Net financial position",
-            _fmt_inr(metrics.get("estimated_net_financial_position")),
-            border=True,
-            height="stretch",
-        )
-
-    # Detailed domain metrics table
-    rows = [
-        {"Metric": "Monthly credits", "Value": _fmt_inr(metrics.get("monthly_credits"))},
-        {"Metric": "Monthly debits", "Value": _fmt_inr(metrics.get("monthly_debits"))},
-        {"Metric": "Direct investment / other assets", "Value": _fmt_inr(metrics.get("investment_portfolio_value"))},
-        {"Metric": "Mutual fund exposure", "Value": _fmt_inr(metrics.get("mutual_fund_exposure"))},
-        {"Metric": "Monthly SIP commitments", "Value": _fmt_inr(metrics.get("monthly_sip_commitments"))},
-        {"Metric": "Credit card outstanding", "Value": _fmt_inr(metrics.get("credit_card_outstanding"))},
-    ]
-    if metrics.get("existing_loans"):
-        rows.append({"Metric": "Existing loans", "Value": _fmt_inr(metrics.get("existing_loans"))})
-
-    if "goals" in metrics and metrics["goals"]:
-        st.subheader("Financial goals progress")
-        for g in metrics["goals"]:
-            pct_clamped = max(0.0, min(100.0, float(g["completion_pct"]))) / 100.0
-            st.markdown(
-                f"**{g['name']}** — **{g['completion_pct']}%** "
-                f"({_fmt_inr(g['allocated'])} / {_fmt_inr(g['target'])}, target `{g['target_date']}`)"
+    with st.container(border=True):
+        st.subheader("Unified Customer Financial Dashboard")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.badge(f"Pattern: {pattern}", color="blue")
+            st.badge(
+                "Supervisor: PASSED" if passed else f"Supervisor: {rounds} round(s)",
+                color="green" if passed else "orange",
             )
-            st.progress(pct_clamped)
+            st.caption(
+                f"Profile: **{metrics.get('customer_name')}** (`{metrics.get('customer_id')}` | {metrics.get('tier')}) · "
+                f"As of: {metrics.get('data_as_of')} · Domains: `{consulted}`"
+            )
 
-    alerts = metrics.get("alerts", [])
-    if alerts:
-        st.warning("\n".join(f"- {a}" for a in alerts), title="Alerts & reminders", icon=":material/warning:")
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            st.metric("Savings balance", _fmt_inr(metrics.get("savings_balance")), border=True, height="stretch")
+        with k2:
+            inv_val = metrics.get("investment_portfolio_value")
+            mf_val = metrics.get("mutual_fund_exposure")
+            combined_inv = (inv_val or 0.0) + (mf_val or 0.0) if (inv_val is not None or mf_val is not None) else None
+            st.metric("Investments & MF", _fmt_inr(combined_inv), border=True, height="stretch")
+        with k3:
+            st.metric(
+                "Total liabilities",
+                _fmt_inr(metrics.get("verified_liabilities_from_consulted_domains")),
+                border=True,
+                height="stretch",
+            )
+        with k4:
+            st.metric(
+                "Estimated net position",
+                _fmt_inr(metrics.get("estimated_net_financial_position")),
+                border=True,
+                height="stretch",
+            )
+
+        rows = [
+            {"Financial Metric": "Savings Balance", "Verified Value": _fmt_inr(metrics.get("savings_balance"))},
+            {
+                "Financial Metric": "Monthly Credits / Debits",
+                "Verified Value": f"{_fmt_inr(metrics.get('monthly_credits'))} / {_fmt_inr(metrics.get('monthly_debits'))}",
+            },
+            {
+                "Financial Metric": "Direct Investment / Other Assets",
+                "Verified Value": _fmt_inr(metrics.get("investment_portfolio_value")),
+            },
+            {"Financial Metric": "Mutual Fund Exposure", "Verified Value": _fmt_inr(metrics.get("mutual_fund_exposure"))},
+            {"Financial Metric": "Monthly SIP Commitments", "Verified Value": _fmt_inr(metrics.get("monthly_sip_commitments"))},
+            {"Financial Metric": "Credit Card Outstanding", "Verified Value": _fmt_inr(metrics.get("credit_card_outstanding"))},
+        ]
+        if metrics.get("existing_loans"):
+            rows.append({"Financial Metric": "Existing Loans", "Verified Value": _fmt_inr(metrics.get("existing_loans"))})
+        rows.extend([
+            {
+                "Financial Metric": "Verified Assets (Consulted)",
+                "Verified Value": _fmt_inr(metrics.get("verified_assets_from_consulted_domains")),
+            },
+            {
+                "Financial Metric": "Verified Liabilities (Consulted)",
+                "Verified Value": _fmt_inr(metrics.get("verified_liabilities_from_consulted_domains")),
+            },
+            {
+                "Financial Metric": "Estimated Net Financial Position",
+                "Verified Value": _fmt_inr(metrics.get("estimated_net_financial_position")),
+            },
+        ])
+        st.table(rows)
+
+        if "goals" in metrics and metrics["goals"]:
+            st.markdown("**Financial goals progress**")
+            for g in metrics["goals"]:
+                pct_clamped = max(0.0, min(100.0, float(g["completion_pct"]))) / 100.0
+                st.markdown(
+                    f"- **{g['name']}**: **{g['completion_pct']}%** "
+                    f"({_fmt_inr(g['allocated'])} / {_fmt_inr(g['target'])}, target `{g['target_date']}`)"
+                )
+                st.progress(pct_clamped)
+
+        alerts = metrics.get("alerts", [])
+        if alerts:
+            st.warning("\n".join(f"- {a}" for a in alerts), title="Alerts & reminders", icon=":material/warning:")
 
     with st.container(border=True):
         st.subheader("Master Banking Agent response")
         st.markdown(result.get("final_response", ""))
-
-    with st.expander("Unified financial metrics breakdown", expanded=False):
-        st.table(rows)
 
     with st.expander("Behind-the-scenes specialist agent outputs", expanded=False):
         latest = {r["agent_key"]: r for r in result.get("reports", [])}
@@ -229,10 +260,6 @@ def _render_results(result: dict) -> None:
             st.markdown(rep["content"])
             st.divider()
 
-    with st.expander("Audit trace & agent handoffs", expanded=False):
-        for step in result.get("audit_trace", []):
-            st.markdown(f"- {step}")
-
 
 _init_session_state()
 _sync_secrets_to_env()
@@ -240,10 +267,20 @@ graph = get_compiled_graph()
 provider = which_provider()
 
 # ---------------------------------------------------------------------------
-# Sidebar: Session, Provider Status & LangGraph Architecture
+# Header (Matches 127.0.0.1:7875)
 # ---------------------------------------------------------------------------
-with st.sidebar:
-    st.header("Banking session")
+st.title("Banking Multi-Agent Personal Financial Management System")
+st.caption(
+    "Master Banking Agent coordinating 5 specialized agents (Savings, Investments, Financial Goals, "
+    "Mutual Funds, Credit Cards) using Router, Orchestrator (Send API), and Supervisor Reflection patterns."
+)
+
+# ---------------------------------------------------------------------------
+# Top Two-Column Workspace (Matches 127.0.0.1:7875 scale=1 / scale=2 layout)
+# ---------------------------------------------------------------------------
+left_col, right_col = st.columns([1, 2], gap="large")
+
+with left_col:
     selected_customer = st.selectbox(
         "Authorized customer session",
         options=st.session_state["customer_choices"],
@@ -252,6 +289,7 @@ with st.sidebar:
     st.session_state["active_customer_id"] = selected_customer
 
     if provider == "none":
+        active_llm_provider = None
         st.warning(
             "Add `GROQ_API_KEY` or `DEEPSEEK_API_KEY` in **Streamlit Cloud -> Settings -> Secrets**, "
             "or enter a temporary key below for this session.",
@@ -277,7 +315,6 @@ with st.sidebar:
             else:
                 st.session_state["session_groq_key"] = session_key.strip()
                 os.environ["GROQ_API_KEY"] = session_key.strip()
-            provider = which_provider()
             st.rerun()
     else:
         configured = available_providers()
@@ -292,74 +329,42 @@ with st.sidebar:
             active_llm_provider = None if selected_llm.startswith("Auto") else selected_llm
         else:
             active_llm_provider = provider
-            st.caption(f"Active LLM provider: **{provider}**")
+            st.caption(f"Running on: **{provider}**")
 
-    if provider == "none":
-        active_llm_provider = None
-
-    graph_png_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banking_multi_agent_graph.png")
-    if os.path.exists(graph_png_path) and os.path.getsize(graph_png_path) > 1000:
-        st.image(
-            graph_png_path,
-            caption="LangGraph multi-agent architecture",
-            alt="LangGraph flowchart showing Master Agent coordinating 5 banking specialists, consolidation, and supervisor reflection loop",
-            width="stretch",
-        )
-    else:
-        st.caption("LangGraph multi-agent architecture")
-        st.code(graph.get_graph().draw_mermaid(), language="mermaid")
-
-def _execute_query_safely(request: str, customer_id: str, chosen_provider: str | None) -> dict | None:
-    """Run the multi-agent query and surface friendly UI errors instead of raw tracebacks."""
-    try:
-        return run_banking_query(
-            request=request,
-            customer_id=customer_id,
-            graph=graph,
-            provider=chosen_provider,
-        )
-    except Exception as exc:
-        err_text = str(exc)
-        if "rate" in err_text.lower() or "429" in err_text or "413" in err_text:
-            st.error(
-                "The LLM provider hit a rate or token-per-minute limit. Wait 30–60 seconds and try again, "
-                "or switch **LLM provider** to **DeepSeek** in the sidebar.",
-                title="Provider rate limit reached",
-                icon=":material/hourglass_top:",
+    with st.container(border=True):
+        st.markdown("**LangGraph Multi-Agent Architecture**")
+        graph_png_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banking_multi_agent_graph.png")
+        if os.path.exists(graph_png_path) and os.path.getsize(graph_png_path) > 1000:
+            st.image(
+                graph_png_path,
+                alt="LangGraph flowchart showing Master Agent coordinating 5 banking specialists, consolidation, and supervisor reflection loop",
+                width="stretch",
             )
         else:
-            st.error(
-                f"Unable to complete the request right now ({type(exc).__name__}). Please try again.",
-                title="Request error",
-                icon=":material/error:",
-            )
-        return None
+            st.code(graph.get_graph().draw_mermaid(), language="mermaid")
 
+    with st.container(border=True):
+        st.markdown("**Audit trace & agent handoffs**")
+        if st.session_state["last_result"] and st.session_state["last_result"].get("audit_trace"):
+            for step in st.session_state["last_result"]["audit_trace"]:
+                st.markdown(f"- {step}")
+        else:
+            st.caption("No execution steps recorded yet.")
 
-# ---------------------------------------------------------------------------
-# Main Workspace
-# ---------------------------------------------------------------------------
-st.title("Banking multi-agent personal financial management system")
-st.caption(
-    "Master Banking Agent coordinating 5 specialized agents (Savings, Investments, Goals, "
-    "Mutual Funds, Credit Cards) using Router, Orchestrator (Send API), and Supervisor reflection."
-)
-
-tab_assistant, tab_profile = st.tabs([
-    ":material/dashboard: Financial assistant & dashboard",
-    ":material/person_edit: Customer financial profile (Interactive Form)",
-])
-
-with tab_assistant:
-    st.caption(
-        "Tip: Use the **Customer financial profile (Interactive Form)** tab above to enter your own "
-        "savings, income, loans, mutual funds, credit cards, expenses, and goals."
+with right_col:
+    query_text = st.text_area(
+        "Ask your personal banking manager",
+        key="query_input",
+        height=90,
+        placeholder="e.g., Show me my overall financial position and tell me how I am doing against my financial goals.",
     )
+
     sample_queries = [
-        ("Full financial position & goals", "Show me my overall financial position and tell me how I am doing against my financial goals."),
-        ("Mutual fund deep dive", "Analyze my mutual fund portfolio, market-cap and sector exposure, SIP commitments, and overlapping funds."),
-        ("Savings & cashflow", "Show my savings account balance, monthly credits and debits, and any unusual transactions."),
+        ("Full position & goals", "Show me my overall financial position and tell me how I am doing against my financial goals."),
+        ("Mutual fund portfolio", "Analyze my mutual fund portfolio, market-cap and sector exposure, SIP commitments, and overlapping funds."),
+        ("Savings & alerts", "Show my savings account balance, monthly credits and debits, and any unusual transactions."),
         ("Credit card summary", "What is my credit card outstanding balance, credit utilization, due date, and rewards?"),
+        ("Investments vs MFs", "Give me a breakdown of my direct investments vs mutual funds and flag any concentration risks."),
     ]
     with st.container(horizontal=True):
         for label, prompt_text in sample_queries:
@@ -370,17 +375,12 @@ with tab_assistant:
                 args=(prompt_text,),
             )
 
-    query_text = st.text_area(
-        "Ask your personal banking manager",
-        key="query_input",
-        height=90,
-        placeholder="Ask about your savings, mutual funds, investments, credit cards, or complete financial position...",
-    )
     ask_clicked = st.button(
         "Ask Master Banking Agent",
         type="primary",
         icon=":material/send:",
         key="ask_btn",
+        width="stretch",
         disabled=(provider == "none"),
     )
 
@@ -396,15 +396,39 @@ with tab_assistant:
                 )
             if result is not None:
                 st.session_state["last_result"] = result
+                st.session_state["plan_generated_notice"] = ""
+                st.rerun()
+
+    if st.session_state["plan_generated_notice"]:
+        st.success(
+            st.session_state["plan_generated_notice"],
+            title="Personalized financial goal plan ready",
+            icon=":material/check_circle:",
+        )
 
     if st.session_state["last_result"] is not None:
-        _render_results(st.session_state["last_result"])
+        _render_dashboard_and_response(st.session_state["last_result"])
+    else:
+        st.info(
+            "Ask a question above or complete the **Customer Financial Profile** form below to generate your Unified Customer Financial Dashboard.",
+            title="Ready to assist",
+            icon=":material/account_balance_wallet:",
+        )
+
+# ---------------------------------------------------------------------------
+# Bottom Tabbed Panel: Customer Financial Profile Form (Matches 127.0.0.1:7875)
+# ---------------------------------------------------------------------------
+st.divider()
+tab_profile, tab_mapping = st.tabs([
+    ":material/person_edit: Customer Financial Profile",
+    ":material/hub: How Profile Feeds the 5 Agents",
+])
 
 with tab_profile:
     with st.container(border=True):
         with st.container(horizontal=True, vertical_alignment="center"):
-            st.subheader("My financial dashboard")
-            st.badge("Customer input", color="green")
+            st.subheader("My Financial Dashboard")
+            st.badge("Customer Input", color="green")
         st.caption("Provide your financial information to receive a personalized financial plan.")
 
         with st.container(horizontal=True, horizontal_alignment="right"):
@@ -509,7 +533,7 @@ with tab_profile:
             st.markdown("#### Ready to build your financial plan?")
             st.caption("The Master Agent will analyze your financial profile and coordinate with the specialist agents.")
             submitted_profile = st.form_submit_button(
-                "Generate my financial goal plan →",
+                "Generate My Financial Goal Plan →",
                 type="primary",
                 width="stretch",
                 disabled=(provider == "none"),
@@ -561,9 +585,17 @@ with tab_profile:
 
         if plan_result is not None:
             st.session_state["last_result"] = plan_result
-            st.success(
-                f"Session `{session_id}` active — your personalized financial goal plan is ready below and in the Dashboard tab.",
-                title="Financial goal plan generated",
-                icon=":material/check_circle:",
+            st.session_state["plan_generated_notice"] = (
+                f"Personalized Financial Goal Plan generated for session `{session_id}`. "
+                "The Unified Customer Financial Dashboard, Master Agent Response, and Audit Trace above are updated."
             )
-            _render_results(st.session_state["last_result"])
+            st.rerun()
+
+with tab_mapping:
+    st.markdown(
+        "- **Agent 1 (Savings Account Manager):** Reads savings balance, monthly income, and monthly expenses breakdown to compute net monthly surplus.\n"
+        "- **Agent 2 (Investment Account Manager):** Reads other assets and existing loans to evaluate non-MF assets and liabilities.\n"
+        "- **Agent 3 (Financial Goal Manager):** Reads your selected goal, target amount, target date, and investment horizon to calculate completion % and savings gaps.\n"
+        "- **Agent 4 (Mutual Fund Specialist):** Parses your entered mutual fund holdings & total monthly SIP to evaluate allocation, overlap, and alignment with risk appetite.\n"
+        "- **Agent 5 (Credit Card Manager):** Reads card count, credit limit, and outstanding balance to compute credit utilization and alerts."
+    )
