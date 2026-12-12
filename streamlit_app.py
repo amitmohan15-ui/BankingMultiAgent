@@ -347,10 +347,14 @@ st.caption(
 
 tab_assistant, tab_profile = st.tabs([
     ":material/dashboard: Financial assistant & dashboard",
-    ":material/person_edit: Customer financial profile",
+    ":material/person_edit: Customer financial profile (Interactive Form)",
 ])
 
 with tab_assistant:
+    st.caption(
+        "Tip: Use the **Customer financial profile (Interactive Form)** tab above to enter your own "
+        "savings, income, loans, mutual funds, credit cards, expenses, and goals."
+    )
     sample_queries = [
         ("Full financial position & goals", "Show me my overall financial position and tell me how I am doing against my financial goals."),
         ("Mutual fund deep dive", "Analyze my mutual fund portfolio, market-cap and sector exposure, SIP commitments, and overlapping funds."),
