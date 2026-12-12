@@ -1,0 +1,19 @@
+# Secrets & Environment (NEVER commit API keys to GitHub)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python / Virtualenvs / Caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
