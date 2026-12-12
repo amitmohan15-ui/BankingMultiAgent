@@ -69,9 +69,9 @@ SPECIALIST_SPECS = {
 }
 
 
-def build_specialists():
+def build_specialists(provider: str | None = None):
     """Create and return the five domain-isolated specialist agents."""
-    model = get_model(temperature=0.0, max_tokens=350)
+    model = get_model(temperature=0.0, max_tokens=220, provider=provider, reasoning_room=300)
     agents = {}
     for key, spec in SPECIALIST_SPECS.items():
         agents[key] = create_agent(

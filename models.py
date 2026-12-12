@@ -66,16 +66,26 @@ def which_provider():
     return "none"
 
 
-def get_model(temperature=0.0, max_tokens=500):
-    """Return a chat model. Groq if we have its key, otherwise DeepSeek."""
-    provider = which_provider()
-    if provider == "Groq":
+def available_providers():
+    """Return all configured providers in priority order."""
+    providers = []
+    if groq_key() != "":
+        providers.append("Groq")
+    if deepseek_key() != "":
+        providers.append("DeepSeek")
+    return providers
+
+
+def get_model(temperature=0.0, max_tokens=500, provider=None, reasoning_room=700):
+    """Return a chat model. Uses explicit provider if given, else Groq then DeepSeek."""
+    chosen = provider or which_provider()
+    if chosen == "Groq":
         from langchain_groq import ChatGroq
         # This model thinks before it answers, and the thinking counts towards max_tokens.
         # So we keep the thinking short and leave extra room, or the answer can come back empty.
-        return ChatGroq(model=GROQ_MODEL, temperature=temperature, max_tokens=max_tokens + 700,
+        return ChatGroq(model=GROQ_MODEL, temperature=temperature, max_tokens=max_tokens + reasoning_room,
                         reasoning_effort="low", max_retries=8)
-    if provider == "DeepSeek":
+    if chosen == "DeepSeek":
         from langchain_deepseek import ChatDeepSeek
         return ChatDeepSeek(model=DEEPSEEK_MODEL, temperature=temperature, max_tokens=max_tokens)
     print("No model key found. Put GROQ_API_KEY in the .env file, then run 00_setup_check.py.")

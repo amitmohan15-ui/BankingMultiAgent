@@ -10,7 +10,7 @@ import streamlit as st
 
 from banking_multi_agent.data import register_custom_profile
 from banking_multi_agent.graph import build_banking_graph, run_banking_query
-from models import which_provider
+from models import available_providers, which_provider
 
 load_dotenv()
 
@@ -280,7 +280,22 @@ with st.sidebar:
             provider = which_provider()
             st.rerun()
     else:
-        st.caption(f"Active LLM provider: **{provider}**")
+        configured = available_providers()
+        if len(configured) > 1:
+            provider_options = ["Auto (Groq -> DeepSeek)"] + configured
+            selected_llm = st.selectbox(
+                "LLM provider",
+                options=provider_options,
+                index=0,
+                key="selected_llm_provider",
+            )
+            active_llm_provider = None if selected_llm.startswith("Auto") else selected_llm
+        else:
+            active_llm_provider = provider
+            st.caption(f"Active LLM provider: **{provider}**")
+
+    if provider == "none":
+        active_llm_provider = None
 
     graph_png_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banking_multi_agent_graph.png")
     if os.path.exists(graph_png_path) and os.path.getsize(graph_png_path) > 1000:
@@ -293,6 +308,33 @@ with st.sidebar:
     else:
         st.caption("LangGraph multi-agent architecture")
         st.code(graph.get_graph().draw_mermaid(), language="mermaid")
+
+def _execute_query_safely(request: str, customer_id: str, chosen_provider: str | None) -> dict | None:
+    """Run the multi-agent query and surface friendly UI errors instead of raw tracebacks."""
+    try:
+        return run_banking_query(
+            request=request,
+            customer_id=customer_id,
+            graph=graph,
+            provider=chosen_provider,
+        )
+    except Exception as exc:
+        err_text = str(exc)
+        if "rate" in err_text.lower() or "429" in err_text or "413" in err_text:
+            st.error(
+                "The LLM provider hit a rate or token-per-minute limit. Wait 30–60 seconds and try again, "
+                "or switch **LLM provider** to **DeepSeek** in the sidebar.",
+                title="Provider rate limit reached",
+                icon=":material/hourglass_top:",
+            )
+        else:
+            st.error(
+                f"Unable to complete the request right now ({type(exc).__name__}). Please try again.",
+                title="Request error",
+                icon=":material/error:",
+            )
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Main Workspace
@@ -343,11 +385,13 @@ with tab_assistant:
             st.warning("Please enter a banking question first.", icon=":material/info:")
         else:
             with st.spinner("Coordinating with specialist banking agents..."):
-                st.session_state["last_result"] = run_banking_query(
+                result = _execute_query_safely(
                     request=query_text.strip(),
                     customer_id=st.session_state["active_customer_id"],
-                    graph=graph,
+                    chosen_provider=active_llm_provider,
                 )
+            if result is not None:
+                st.session_state["last_result"] = result
 
     if st.session_state["last_result"] is not None:
         _render_results(st.session_state["last_result"])
@@ -505,15 +549,17 @@ with tab_profile:
             f"({st.session_state['prof_horizon']}). Coordinate with all five specialist agents."
         )
         with st.spinner("Master Agent is coordinating all 5 specialist agents..."):
-            st.session_state["last_result"] = run_banking_query(
+            plan_result = _execute_query_safely(
                 request=plan_prompt,
                 customer_id=session_id,
-                graph=graph,
+                chosen_provider=active_llm_provider,
             )
 
-        st.success(
-            f"Session `{session_id}` active — your personalized financial goal plan is ready below and in the Dashboard tab.",
-            title="Financial goal plan generated",
-            icon=":material/check_circle:",
-        )
-        _render_results(st.session_state["last_result"])
+        if plan_result is not None:
+            st.session_state["last_result"] = plan_result
+            st.success(
+                f"Session `{session_id}` active — your personalized financial goal plan is ready below and in the Dashboard tab.",
+                title="Financial goal plan generated",
+                icon=":material/check_circle:",
+            )
+            _render_results(st.session_state["last_result"])

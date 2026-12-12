@@ -14,7 +14,7 @@ from typing_extensions import TypedDict
 
 from banking_multi_agent.agents import SPECIALIST_SPECS, build_specialists
 from banking_multi_agent.data import get_authorized_customer_data
-from models import get_model
+from models import deepseek_key, get_model, which_provider
 
 AgentKey = Literal["savings", "investment", "goal", "mutual_fund", "credit_card"]
 
@@ -28,14 +28,14 @@ AGENT_NODE_MAP = {
 
 MAX_ROUNDS = 2
 
-_SPECIALISTS = None
+_SPECIALISTS_CACHE: dict[str, dict] = {}
 
 
-def _get_specialists():
-    global _SPECIALISTS
-    if _SPECIALISTS is None:
-        _SPECIALISTS = build_specialists()
-    return _SPECIALISTS
+def _get_specialists(provider: str | None = None):
+    key = provider or which_provider()
+    if key not in _SPECIALISTS_CACHE:
+        _SPECIALISTS_CACHE[key] = build_specialists(provider=key)
+    return _SPECIALISTS_CACHE[key]
 
 
 class RoutingDecision(BaseModel):
@@ -70,6 +70,7 @@ class ReviewDecision(BaseModel):
 
 class BankingState(TypedDict):
     customer_id: str
+    provider: str
     request: str
     pattern: str
     selected_agents: list[str]
@@ -87,21 +88,22 @@ class BankingState(TypedDict):
 
 class SpecialistPacket(TypedDict):
     customer_id: str
+    provider: str
     agent_key: str
     request: str
     focus_instruction: str
 
 
-def _planner_model():
-    return get_model(temperature=0.0, max_tokens=250).with_structured_output(RoutingDecision)
+def _planner_model(provider: str | None = None):
+    return get_model(temperature=0.0, max_tokens=200, provider=provider, reasoning_room=300).with_structured_output(RoutingDecision)
 
 
-def _reviewer_model():
-    return get_model(temperature=0.0, max_tokens=250).with_structured_output(ReviewDecision)
+def _reviewer_model(provider: str | None = None):
+    return get_model(temperature=0.0, max_tokens=200, provider=provider, reasoning_room=300).with_structured_output(ReviewDecision)
 
 
-def _synthesizer_model():
-    return get_model(temperature=0.0, max_tokens=850)
+def _synthesizer_model(provider: str | None = None):
+    return get_model(temperature=0.0, max_tokens=700, provider=provider, reasoning_room=400)
 
 
 def _unique_preserve_order(items: list[str]) -> list[str]:
@@ -202,7 +204,8 @@ def compute_verified_dashboard_metrics(customer_id: str, consulted_agents: list[
 # ------------------------------------------------------------------- Graph Nodes
 def master_plan(state: BankingState):
     """Master Agent classification & orchestration planner."""
-    decision = _planner_model().invoke(
+    provider = state.get("provider") or which_provider()
+    decision = _planner_model(provider).invoke(
         "You are the Master Banking Agent (Personal Banking Manager).\n"
         "Decide which specialist agent(s) are needed for this customer request:\n"
         "- 'savings': Agent 1 (savings balance, credits/debits, transactions, statements, holds)\n"
@@ -231,11 +234,13 @@ def master_plan(state: BankingState):
 
 def dispatch_specialists(state: BankingState):
     """Fan out to 1 specialist (Router) or multiple in parallel (Orchestrator via Send)."""
+    provider = state.get("provider") or which_provider()
     return [
         Send(
             AGENT_NODE_MAP[agent_key],
             {
                 "customer_id": state["customer_id"],
+                "provider": provider,
                 "agent_key": agent_key,
                 "request": state["request"],
                 "focus_instruction": state["focus_instruction"],
@@ -250,7 +255,7 @@ def _make_specialist_node(agent_key: str):
     title = SPECIALIST_SPECS[agent_key]["title"]
 
     def specialist_node(state: SpecialistPacket):
-        agent = _get_specialists()[agent_key]
+        agent = _get_specialists(state.get("provider"))[agent_key]
         prompt = (
             f"Authorized Customer ID: {state['customer_id']}\n"
             f"Customer Request: {state['request']}\n"
@@ -283,7 +288,8 @@ def master_consolidate(state: BankingState):
     )
     compact_metrics = json.dumps(metrics, separators=(",", ":"))
 
-    reply = _synthesizer_model().invoke(
+    provider = state.get("provider") or which_provider()
+    reply = _synthesizer_model(provider).invoke(
         "You are the Master Banking Agent (Personal Banking Manager).\n"
         "Present a clear, friendly, professional response to the customer using ONLY the "
         "verified specialist reports and verified dashboard metrics below.\n"
@@ -309,8 +315,9 @@ def master_consolidate(state: BankingState):
 
 def supervisor_review(state: BankingState):
     """Supervisor / Reflection node checking completeness, accuracy, and banking rules."""
+    provider = state.get("provider") or which_provider()
     consulted = sorted({rep["agent_key"] for rep in state["reports"]})
-    review = _reviewer_model().invoke(
+    review = _reviewer_model(provider).invoke(
         "You are the Banking Supervisor / Quality & Compliance Reviewer.\n"
         "Check whether the Master Agent's response completely and accurately answers the customer's request "
         "using the consulted specialist reports.\n"
@@ -340,11 +347,13 @@ def after_review(state: BankingState):
     """Loop back to targeted specialists if gaps exist and rounds < MAX_ROUNDS; else finish."""
     if state["passed"] or state["rounds"] >= MAX_ROUNDS or not state["follow_up_agents"]:
         return "done"
+    provider = state.get("provider") or which_provider()
     return [
         Send(
             AGENT_NODE_MAP[agent_key],
             {
                 "customer_id": state["customer_id"],
+                "provider": provider,
                 "agent_key": agent_key,
                 "request": state["request"],
                 "focus_instruction": state["follow_up_instruction"] or "Provide missing verification details.",
@@ -375,11 +384,29 @@ def build_banking_graph():
     return builder.compile()
 
 
-def run_banking_query(request: str, customer_id: str = "CUST-1001", graph=None) -> dict:
-    """Invoke the compiled Banking Multi-Agent graph on one customer query."""
+def _is_rate_limit_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "ratelimit" in type(exc).__name__.lower()
+        or "rate_limit" in msg
+        or "429" in msg
+        or "413" in msg
+        or "tokens per minute" in msg
+    )
+
+
+def run_banking_query(
+    request: str,
+    customer_id: str = "CUST-1001",
+    graph=None,
+    provider: str | None = None,
+) -> dict:
+    """Invoke the compiled Banking Multi-Agent graph with automatic DeepSeek fallback."""
     compiled = graph or build_banking_graph()
-    return compiled.invoke({
+    chosen_provider = provider or which_provider()
+    initial_state = {
         "customer_id": customer_id,
+        "provider": chosen_provider,
         "request": request,
         "pattern": "",
         "selected_agents": [],
@@ -393,4 +420,22 @@ def run_banking_query(request: str, customer_id: str = "CUST-1001", graph=None) 
         "follow_up_instruction": "",
         "rounds": 0,
         "audit_trace": [],
-    })
+    }
+    invoke_cfg = {"max_concurrency": 2} if chosen_provider == "Groq" else None
+    try:
+        return compiled.invoke(initial_state, config=invoke_cfg)
+    except Exception as exc:
+        if chosen_provider == "Groq" and _is_rate_limit_error(exc) and deepseek_key() != "":
+            fallback_state = dict(initial_state)
+            fallback_state["provider"] = "DeepSeek"
+            fallback_state["audit_trace"] = [
+                "[System Fallback] Groq rate limit reached; automatically switched to DeepSeek."
+            ]
+            try:
+                return compiled.invoke(fallback_state)
+            except Exception as fallback_exc:
+                # If fallback key is invalid/unauthorized, surface the original rate-limit error
+                if "authentication" in str(fallback_exc).lower() or "401" in str(fallback_exc):
+                    raise exc from fallback_exc
+                raise
+        raise
