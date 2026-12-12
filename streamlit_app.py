@@ -15,18 +15,36 @@ from models import which_provider
 load_dotenv()
 
 
+def _find_in_secrets(mapping: dict, target_upper: str) -> str:
+    for key, val in mapping.items():
+        if isinstance(val, dict):
+            nested = _find_in_secrets(val, target_upper)
+            if nested:
+                return nested
+        elif str(key).strip().upper() == target_upper and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
 def _sync_secrets_to_env() -> None:
-    """Expose Streamlit Cloud secrets to environment variables without logging values."""
+    """Expose Streamlit Cloud secrets (and optional session keys) to env vars."""
+    try:
+        secrets_dict = st.secrets.to_dict()
+    except Exception:
+        secrets_dict = {}
+
     for key in ("GROQ_API_KEY", "DEEPSEEK_API_KEY", "SAVE_GRAPH_IMAGES"):
-        if not os.getenv(key):
-            try:
-                if key in st.secrets:
-                    os.environ[key] = str(st.secrets[key]).strip()
-            except Exception:
-                pass
+        if not os.getenv(key, "").strip():
+            found = _find_in_secrets(secrets_dict, key)
+            if found:
+                os.environ[key] = found
 
+    # Apply session-entered fallback keys if provided in sidebar
+    if st.session_state.get("session_groq_key"):
+        os.environ["GROQ_API_KEY"] = st.session_state["session_groq_key"].strip()
+    if st.session_state.get("session_deepseek_key"):
+        os.environ["DEEPSEEK_API_KEY"] = st.session_state["session_deepseek_key"].strip()
 
-_sync_secrets_to_env()
 
 st.set_page_config(
     page_title="Banking Multi-Agent Financial Manager",
@@ -66,6 +84,8 @@ def _init_session_state() -> None:
         "prof_exp_total": "",
         "prof_risk": "Moderate",
         "prof_horizon": "Long term (7+ years)",
+        "session_groq_key": "",
+        "session_deepseek_key": "",
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -215,6 +235,7 @@ def _render_results(result: dict) -> None:
 
 
 _init_session_state()
+_sync_secrets_to_env()
 graph = get_compiled_graph()
 provider = which_provider()
 
@@ -231,11 +252,33 @@ with st.sidebar:
     st.session_state["active_customer_id"] = selected_customer
 
     if provider == "none":
-        st.error(
-            "Add `GROQ_API_KEY` or `DEEPSEEK_API_KEY` in `.streamlit/secrets.toml` or Streamlit Cloud Secrets.",
+        st.warning(
+            "Add `GROQ_API_KEY` or `DEEPSEEK_API_KEY` in **Streamlit Cloud -> Settings -> Secrets**, "
+            "or enter a temporary key below for this session.",
             title="API key missing",
             icon=":material/key_off:",
         )
+        session_provider = st.segmented_control(
+            "Session provider",
+            options=["Groq", "DeepSeek"],
+            default="Groq",
+            key="session_provider_choice",
+        )
+        session_key = st.text_input(
+            "Temporary API key (session only)",
+            type="password",
+            placeholder="Paste gsk_... or sk-...",
+            key="session_api_key_input",
+        )
+        if session_key.strip():
+            if session_provider == "DeepSeek":
+                st.session_state["session_deepseek_key"] = session_key.strip()
+                os.environ["DEEPSEEK_API_KEY"] = session_key.strip()
+            else:
+                st.session_state["session_groq_key"] = session_key.strip()
+                os.environ["GROQ_API_KEY"] = session_key.strip()
+            provider = which_provider()
+            st.rerun()
     else:
         st.caption(f"Active LLM provider: **{provider}**")
 

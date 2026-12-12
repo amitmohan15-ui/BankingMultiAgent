@@ -23,6 +23,18 @@ GROQ_MODEL = "openai/gpt-oss-120b"      # an open model, hosted by Groq
 DEEPSEEK_MODEL = "deepseek-chat"
 
 
+def _find_secret_recursive(mapping, target_upper: str) -> str:
+    """Search top-level and nested Streamlit secret tables case-insensitively."""
+    for key, val in mapping.items():
+        if isinstance(val, dict):
+            nested = _find_secret_recursive(val, target_upper)
+            if nested:
+                return nested
+        elif str(key).strip().upper() == target_upper and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
 def _get_secret_or_env(name: str) -> str:
     """Read a key from environment variables first, falling back to Streamlit secrets."""
     val = os.getenv(name, "").strip()
@@ -30,8 +42,8 @@ def _get_secret_or_env(name: str) -> str:
         return val
     try:
         import streamlit as st
-        if name in st.secrets:
-            return str(st.secrets[name]).strip()
+        secrets_dict = st.secrets.to_dict()
+        return _find_secret_recursive(secrets_dict, name.upper())
     except Exception:
         pass
     return ""
