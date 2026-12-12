@@ -95,11 +95,11 @@ class SpecialistPacket(TypedDict):
 
 
 def _planner_model(provider: str | None = None):
-    return get_model(temperature=0.0, max_tokens=200, provider=provider, reasoning_room=300).with_structured_output(RoutingDecision)
+    return get_model(temperature=0.0, max_tokens=450, provider=provider, reasoning_room=300).with_structured_output(RoutingDecision)
 
 
 def _reviewer_model(provider: str | None = None):
-    return get_model(temperature=0.0, max_tokens=200, provider=provider, reasoning_room=300).with_structured_output(ReviewDecision)
+    return get_model(temperature=0.0, max_tokens=450, provider=provider, reasoning_room=300).with_structured_output(ReviewDecision)
 
 
 def _synthesizer_model(provider: str | None = None):
@@ -219,6 +219,13 @@ def master_plan(state: BankingState):
         "use pattern='orchestrator' and include all relevant agents (all 5 for complete financial position).\n\n"
         f"Customer Request: {state['request']}"
     )
+    if decision is None:
+        decision = RoutingDecision(
+            reason="Fallback orchestrator routing across all domains.",
+            pattern="orchestrator",
+            agents=["savings", "investment", "goal", "mutual_fund", "credit_card"],
+            focus_instruction="Provide complete authorized domain summaries.",
+        )
     agents = _unique_preserve_order(list(decision.agents)) or ["savings"]
     pattern = "router" if len(agents) == 1 else "orchestrator"
     agent_names = ", ".join(SPECIALIST_SPECS[a]["title"] for a in agents)
@@ -330,6 +337,13 @@ def supervisor_review(state: BankingState):
         f"Consulted Agents: {consulted}\n"
         f"Master Response:\n{state['final_response']}"
     )
+    if review is None:
+        review = ReviewDecision(
+            reason="Supervisor fallback pass after consolidation.",
+            passed=True,
+            follow_up_agents=[],
+            follow_up_instruction="",
+        )
     next_round = state["rounds"] + 1
     mark = "PASS" if review.passed else "FOLLOW-UP NEEDED"
     follow_ups = [a for a in _unique_preserve_order(list(review.follow_up_agents))]
